@@ -48,21 +48,36 @@ fn start_pgo_flusher() {
 /// and rustc's default when `LLVM_PROFILE_FILE` is unset or empty) and so must
 /// reset the counters after it. A write that does not merge replaces the file
 /// with the cumulative counts, which is already correct.
+///
+/// Scans as compiler-rt's `parseFilenamePattern` does: the byte after each `%`
+/// is always consumed as its specifier (there is no `%%` escape: the second `%`
+/// is an unknown specifier and dropped), `c` counts only directly after `%`, and
+/// `m` may follow a run of digits. Digits not followed by `m` consume only the
+/// first byte after `%`.
 #[cfg(any(feature = "pgo-flush", test))]
 fn pgo_flush_resets(pattern: Option<&str>) -> Option<bool> {
     let Some(pattern) = pattern.filter(|p| !p.is_empty()) else {
         return Some(true);
     };
-    let has = |spec: u8| {
-        let b = pattern.as_bytes();
-        b.iter().enumerate().any(|(i, &c)| {
-            c == b'%' && {
-                let digits = b[i + 1..].iter().take_while(|d| d.is_ascii_digit()).count();
-                b.get(i + 1 + digits) == Some(&spec)
-            }
-        })
-    };
-    if has(b'c') { None } else { Some(has(b'm')) }
+    let b = pattern.as_bytes();
+    let (mut merge, mut continuous) = (false, false);
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'%' {
+            i += 1;
+            continue;
+        }
+        let spec = i + 1;
+        let digits = b[spec..].iter().take_while(|d| d.is_ascii_digit()).count();
+        if b.get(spec + digits) == Some(&b'm') {
+            merge = true;
+            i = spec + digits + 1;
+        } else {
+            continuous |= b.get(spec) == Some(&b'c');
+            i = spec + 1;
+        }
+    }
+    if continuous { None } else { Some(merge) }
 }
 
 #[cfg(test)]
@@ -76,15 +91,23 @@ mod pgo_flush_tests {
         assert_eq!(pgo_flush_resets(Some("")), Some(true));
         assert_eq!(pgo_flush_resets(Some("pgo/default_%m.profraw")), Some(true));
         assert_eq!(pgo_flush_resets(Some("pgo/run-%4m-%p.profraw")), Some(true));
+        assert_eq!(pgo_flush_resets(Some("pgo/run-%0m.profraw")), Some(true));
+        // `%1` consumes only the `1`; the `2` is plain text and `%m` still merges.
+        assert_eq!(pgo_flush_resets(Some("pgo/run-%12%m.profraw")), Some(true));
     }
 
     #[test]
     fn replacing_profiles_keep_cumulative_counters() {
         assert_eq!(pgo_flush_resets(Some("pgo/run-%p.profraw")), Some(false));
         assert_eq!(pgo_flush_resets(Some("pgo/run.profraw")), Some(false));
-        // `%` must be followed by digits and then `m` to request merging.
-        assert_eq!(pgo_flush_resets(Some("pgo/%pm.profraw")), Some(false));
         assert_eq!(pgo_flush_resets(Some("pgo/run-%")), Some(false));
+        // The byte after `%` is always its specifier, so the `m` or `c` that
+        // follows `%p` or a second `%` is plain text.
+        assert_eq!(pgo_flush_resets(Some("pgo/%pm.profraw")), Some(false));
+        assert_eq!(pgo_flush_resets(Some("pgo/run-%%m.profraw")), Some(false));
+        assert_eq!(pgo_flush_resets(Some("pgo/run-%%c.profraw")), Some(false));
+        // `c` counts only directly after `%`; a count before it is not continuous mode.
+        assert_eq!(pgo_flush_resets(Some("pgo/run-%4c.profraw")), Some(false));
     }
 
     #[test]
